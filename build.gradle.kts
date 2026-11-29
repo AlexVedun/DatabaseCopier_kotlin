@@ -41,7 +41,7 @@ dependencies {
 
     // Kotlin coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-javafx:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-javafx:1.11.0")
 
     // Kotlin serialization
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
