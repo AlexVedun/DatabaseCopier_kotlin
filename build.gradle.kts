@@ -54,7 +54,7 @@ dependencies {
     // Database drivers
     implementation("org.xerial:sqlite-jdbc:3.46.0.0")
     implementation("com.mysql:mysql-connector-j:8.4.0")
-    implementation("org.postgresql:postgresql:42.7.14")
+    implementation("org.postgresql:postgresql:42.7.15")
     implementation("com.microsoft.sqlserver:mssql-jdbc:13.6.2.jre11")
 
     // Logging
