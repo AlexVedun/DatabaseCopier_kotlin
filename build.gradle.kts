@@ -52,7 +52,7 @@ dependencies {
     implementation("org.jetbrains.exposed:exposed-jdbc:1.6.1")
 
     // Database drivers
-    implementation("org.xerial:sqlite-jdbc:3.46.0.0")
+    implementation("org.xerial:sqlite-jdbc:3.54.1.0")
     implementation("com.mysql:mysql-connector-j:8.4.0")
     implementation("org.postgresql:postgresql:42.7.14")
     implementation("com.microsoft.sqlserver:mssql-jdbc:13.6.2.jre11")
