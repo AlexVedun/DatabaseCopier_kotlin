@@ -58,7 +58,7 @@ dependencies {
     implementation("com.microsoft.sqlserver:mssql-jdbc:13.6.2.jre11")
 
     // Logging
-    implementation("ch.qos.logback:logback-classic:1.6.3")
+    implementation("ch.qos.logback:logback-classic:1.6.8")
 
     // Testing
     testImplementation(kotlin("test"))
