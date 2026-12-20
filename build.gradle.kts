@@ -47,7 +47,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
 
     // Exposed for service database
-    implementation("org.jetbrains.exposed:exposed-core:1.6.1")
+    implementation("org.jetbrains.exposed:exposed-core:1.6.2")
     implementation("org.jetbrains.exposed:exposed-dao:1.6.1")
     implementation("org.jetbrains.exposed:exposed-jdbc:1.6.2")
 
