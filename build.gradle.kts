@@ -47,18 +47,18 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
 
     // Exposed for service database
-    implementation("org.jetbrains.exposed:exposed-core:1.6.1")
-    implementation("org.jetbrains.exposed:exposed-dao:1.6.1")
-    implementation("org.jetbrains.exposed:exposed-jdbc:1.6.1")
+    implementation("org.jetbrains.exposed:exposed-core:1.6.2")
+    implementation("org.jetbrains.exposed:exposed-dao:1.6.2")
+    implementation("org.jetbrains.exposed:exposed-jdbc:1.6.2")
 
     // Database drivers
-    implementation("org.xerial:sqlite-jdbc:3.54.1.0")
+    implementation("org.xerial:sqlite-jdbc:3.55.0.0")
     implementation("com.mysql:mysql-connector-j:26.10.0")
     implementation("org.postgresql:postgresql:42.7.15")
     implementation("com.microsoft.sqlserver:mssql-jdbc:13.6.3.jre11")
 
     // Logging
-    implementation("ch.qos.logback:logback-classic:1.6.8")
+    implementation("ch.qos.logback:logback-classic:1.6.10")
 
     // Testing
     testImplementation(kotlin("test"))
