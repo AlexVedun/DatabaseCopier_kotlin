@@ -18,8 +18,13 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
@@ -63,8 +68,138 @@ object AppUpdater {
     const val GITHUB_REPO = "AlexVedun/DatabaseCopier_kotlin"
     const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
     const val DEFAULT_MAC_BUNDLE_NAME = "database-copier.app"
-    private const val STARTUP_CONFIRM_TIMEOUT_MS = 15_000L
+    private const val STARTUP_CONFIRM_TIMEOUT_MS = 30_000L
     private const val UPDATE_TOKEN_ARG = "--database-copier-update-token="
+    internal const val MAC_STARTUP_UNCONFIRMED_EXIT_CODE = 42
+    internal const val MAC_ROLLBACK_FAILED_EXIT_CODE = 43
+
+    // Выполняется внешним процессом /bin/sh ПОСЛЕ подготовки staging-бандла и размонтирования DMG,
+    // чтобы переименование запущенного .app не ломало <java.home>/lib/jspawnhelper текущей JVM.
+    private val MAC_SWAP_AND_RELAUNCH_SCRIPT = """
+        set -u
+        target="${'$'}1"
+        staging="${'$'}2"
+        backup="${'$'}3"
+        token="${'$'}4"
+        marker="${'$'}5"
+        timeout_ticks="${'$'}6"
+        open_bin="${'$'}7"
+
+        validate_path() {
+            p="${'$'}1"
+            label="${'$'}2"
+            case "${'$'}p" in
+                ""|"/"|"/Applications"|"/Applications/")
+                    echo "Небезопасный путь ${'$'}label: '${'$'}p'" >&2
+                    exit 1
+                    ;;
+            esac
+        }
+
+        validate_path "${'$'}target" "target"
+        validate_path "${'$'}staging" "staging"
+        validate_path "${'$'}backup" "backup"
+
+        if [ "${'$'}target" = "${'$'}staging" ] || [ "${'$'}target" = "${'$'}backup" ] || [ "${'$'}staging" = "${'$'}backup" ]; then
+            echo "Пути target, staging и backup должны различаться" >&2
+            exit 1
+        fi
+
+        if [ ! -d "${'$'}staging" ] || [ -L "${'$'}staging" ]; then
+            echo "Подготовленный бандл не найден или является символической ссылкой: ${'$'}staging" >&2
+            exit 1
+        fi
+
+        if [ -L "${'$'}target" ]; then
+            echo "Целевой бандл является символической ссылкой: ${'$'}target" >&2
+            exit 1
+        fi
+
+        backup_created=0
+        target_replaced=0
+
+        rollback() {
+            cause_msg="${'$'}1"
+            if [ "${'$'}backup_created" -eq 1 ]; then
+                if [ -e "${'$'}target" ] || [ -L "${'$'}target" ]; then
+                    if ! rm -rf -- "${'$'}target"; then
+                        echo "${'$'}cause_msg; кроме того, не удалось удалить ${'$'}target при откате. Резервная копия сохранена в ${'$'}backup" >&2
+                        exit $MAC_ROLLBACK_FAILED_EXIT_CODE
+                    fi
+                fi
+                if ! mv -- "${'$'}backup" "${'$'}target"; then
+                    echo "${'$'}cause_msg; кроме того, не удалось восстановить резервную копию из ${'$'}backup в ${'$'}target" >&2
+                    exit $MAC_ROLLBACK_FAILED_EXIT_CODE
+                fi
+                if [ -e "${'$'}staging" ] || [ -L "${'$'}staging" ]; then
+                    rm -rf -- "${'$'}staging" 2>/dev/null || true
+                fi
+                echo "${'$'}cause_msg (предыдущая версия восстановлена)" >&2
+                exit 1
+            else
+                if [ "${'$'}target_replaced" -eq 1 ] && { [ -e "${'$'}target" ] || [ -L "${'$'}target" ]; }; then
+                    rm -rf -- "${'$'}target" 2>/dev/null || true
+                fi
+                if [ -e "${'$'}staging" ] || [ -L "${'$'}staging" ]; then
+                    rm -rf -- "${'$'}staging" 2>/dev/null || true
+                fi
+                echo "${'$'}cause_msg" >&2
+                exit 1
+            fi
+        }
+
+        if [ -e "${'$'}backup" ] || [ -L "${'$'}backup" ]; then
+            if ! rm -rf -- "${'$'}backup"; then
+                rm -rf -- "${'$'}staging" 2>/dev/null || true
+                echo "Не удалось удалить старую резервную копию ${'$'}backup" >&2
+                exit 1
+            fi
+        fi
+
+        if [ -e "${'$'}target" ]; then
+            if ! mv -- "${'$'}target" "${'$'}backup"; then
+                rm -rf -- "${'$'}staging" 2>/dev/null || true
+                echo "Не удалось переименовать ${'$'}target в ${'$'}backup" >&2
+                exit 1
+            fi
+            backup_created=1
+        fi
+
+        if ! mv -- "${'$'}staging" "${'$'}target"; then
+            rollback "Не удалось переместить обновлённый бандл в ${'$'}target"
+        fi
+        target_replaced=1
+
+        rm -f -- "${'$'}marker" 2>/dev/null || true
+
+        if ! launch_output=${'$'}("${'$'}open_bin" -n "${'$'}target" --args "$UPDATE_TOKEN_ARG${'$'}token" 2>&1); then
+            rollback "Не удалось запустить обновлённое приложение ${'$'}target: ${'$'}launch_output"
+        fi
+
+        confirm_marker() {
+            if [ -f "${'$'}marker" ]; then
+                recorded=${'$'}(cat -- "${'$'}marker" 2>/dev/null | tr -d '\r\n[:space:]')
+                if [ "${'$'}recorded" = "${'$'}token" ]; then
+                    rm -f -- "${'$'}marker" 2>/dev/null || true
+                    if [ "${'$'}backup_created" -eq 1 ]; then
+                        rm -rf -- "${'$'}backup" 2>/dev/null || true
+                    fi
+                    exit 0
+                fi
+            fi
+        }
+
+        confirm_marker
+        tick=0
+        while [ "${'$'}tick" -lt "${'$'}timeout_ticks" ]; do
+            LC_ALL=C sleep 0.2 2>/dev/null || sleep 1
+            tick=${'$'}((tick + 1))
+            confirm_marker
+        done
+
+        echo "Не удалось подтвердить запуск обновлённого приложения ${'$'}target. Новый экземпляр может ещё работать; резервная копия сохранена в ${'$'}backup." >&2
+        exit $MAC_STARTUP_UNCONFIRMED_EXIT_CODE
+    """.trimIndent()
 
     internal var startupMarkerDir: File = getAppDataDir()
 
@@ -257,13 +392,23 @@ object AppUpdater {
         dmgFile: File,
         targetAppBundle: File = resolveMacAppBundlePath(),
         commandRunner: (List<String>) -> CommandResult = ::runCommand,
-        relauncher: (File) -> Unit = { app -> relaunchMacAppAndAwaitReady(app, commandRunner) },
         onShutdown: () -> Unit = ::shutdownApplication,
+        startupTimeoutMs: Long = STARTUP_CONFIRM_TIMEOUT_MS,
+        openBinary: String = "open",
     ) {
+        validateMacAppBundlePath(targetAppBundle)
+        val normalizedTarget = targetAppBundle.toPath().toAbsolutePath().normalize().toFile()
+        val parentDir = normalizedTarget.parentFile
+        val stagingAppBundle = File(parentDir, ".${normalizedTarget.name}.staging-${UUID.randomUUID()}")
+        val backupAppBundle = File(parentDir, "${normalizedTarget.name}.old")
+
+        // Фаза 1: монтируем DMG, копируем новый .app во временный staging-каталог рядом с целевым
+        // и полностью размонтируем DMG. Сам targetAppBundle на этом этапе НЕ трогается, чтобы
+        // <java.home>/lib/jspawnhelper текущей JVM оставался на месте и все дочерние команды работали.
         val mountPoint = Files.createTempDirectory("database-copier-dmg-").toFile()
-        val backupAppBundle = File(targetAppBundle.parentFile, "${targetAppBundle.name}.old")
         var mounted = false
-        var backupCreated = false
+        var detached = false
+        var stagingStarted = false
 
         try {
             val attachCmd = buildMacAttachCommand(dmgFile, mountPoint)
@@ -276,104 +421,190 @@ object AppUpdater {
             val mountedApp = findAppBundleInDirectory(mountPoint)
                 ?: throw IOException("Внутри смонтированного образа ${dmgFile.name} не найден .app-бандл")
 
-            val hadExistingTarget = targetAppBundle.exists()
-
-            if (backupAppBundle.exists()) {
-                val cleanOldBackup = commandRunner(listOf("rm", "-rf", backupAppBundle.absolutePath))
-                if (cleanOldBackup.exitCode != 0) {
-                    throw IOException(
-                        "Не удалось удалить старую резервную копию ${backupAppBundle.absolutePath}: ${cleanOldBackup.output}"
-                    )
-                }
+            if (!parentDir.exists() && !parentDir.mkdirs()) {
+                throw IOException("Не удалось создать директорию ${parentDir.absolutePath}")
             }
 
-            // Сохраняем предыдущий .app до подтверждения запуска. При таймауте macOS оставляем
-            // резервную копию на месте: новый процесс может всё ещё инициализироваться.
-            if (hadExistingTarget) {
-                val moveToBackup = commandRunner(
-                    listOf("mv", targetAppBundle.absolutePath, backupAppBundle.absolutePath)
-                )
-                if (moveToBackup.exitCode != 0) {
-                    throw IOException(
-                        "Не удалось переименовать ${targetAppBundle.absolutePath} в ${backupAppBundle.name}: ${moveToBackup.output}"
-                    )
-                }
-                backupCreated = true
-            } else {
-                targetAppBundle.parentFile?.mkdirs()
-            }
-
+            stagingStarted = true
             val copyResult = commandRunner(
-                listOf("ditto", mountedApp.absolutePath, targetAppBundle.absolutePath)
+                listOf("ditto", mountedApp.absolutePath, stagingAppBundle.absolutePath)
             )
             if (copyResult.exitCode != 0) {
-                throw IOException("Не удалось скопировать ${mountedApp.name} в ${targetAppBundle.absolutePath}: ${copyResult.output}")
+                throw IOException(
+                    "Не удалось скопировать ${mountedApp.name} в ${stagingAppBundle.absolutePath}: ${copyResult.output}"
+                )
             }
 
             // Снимаем карантинный атрибут со свежескопированного бандла, чтобы macOS не блокировала
             // повторный запуск без цифровой подписи Apple Developer ID.
-            commandRunner(listOf("xattr", "-cr", targetAppBundle.absolutePath))
+            runCatching {
+                val xattrResult = commandRunner(listOf("xattr", "-cr", stagingAppBundle.absolutePath))
+                if (xattrResult.exitCode != 0) {
+                    logger.warn("xattr -cr returned exit code {} for {}: {}", xattrResult.exitCode, stagingAppBundle, xattrResult.output)
+                }
+            }.onFailure {
+                logger.warn("Could not clear quarantine attributes on {}", stagingAppBundle, it)
+            }
         } catch (e: Throwable) {
-            if (backupCreated) {
-                rollbackMacAppBundle(targetAppBundle, backupAppBundle, commandRunner, e)
+            if (stagingStarted) {
+                cleanupStagingDirectory(stagingAppBundle, commandRunner)
             }
             throw e
         } finally {
             if (mounted) {
-                runCatching {
+                detached = runCatching {
                     val detachResult = commandRunner(buildMacDetachCommand(mountPoint, force = false))
-                    if (detachResult.exitCode != 0) {
-                        commandRunner(buildMacDetachCommand(mountPoint, force = true))
+                    if (detachResult.exitCode == 0) {
+                        true
+                    } else {
+                        commandRunner(buildMacDetachCommand(mountPoint, force = true)).exitCode == 0
                     }
+                }.getOrDefault(false)
+                if (!detached) {
+                    logger.warn("Could not detach DMG mount point {}; leaving directory in place to avoid touching mounted contents", mountPoint)
                 }
             }
-            runCatching { mountPoint.deleteRecursively() }
-        }
-
-        try {
-            relauncher(targetAppBundle)
-        } catch (e: Throwable) {
-            // Launch Services does not return the new app's PID. After a timeout it may still be
-            // starting, so replacing its bundle underneath it is less safe than retaining .old.
-            if (backupCreated && e !is MacStartupUnconfirmedException) {
-                rollbackMacAppBundle(targetAppBundle, backupAppBundle, commandRunner, e)
-            } else if (e is MacStartupUnconfirmedException) {
-                logger.warn("macOS update startup is unconfirmed; backup retained at {}", backupAppBundle, e)
+            // НИКОГДА не вызываем deleteRecursively() для mountPoint: jpackage DMG содержит
+            // симлинк Applications -> /Applications, и при неудачном detach рекурсивное удаление
+            // переходит по нему и удаляет пользовательские приложения из /Applications.
+            if (!mounted || detached) {
+                runCatching { Files.deleteIfExists(mountPoint.toPath()) }
             }
-            throw e
         }
 
-        // Только после подтверждённого запуска новой версии синхронно удаляем резервную копию .app.old
-        // и временный DMG, и лишь затем завершаем старый процесс.
-        if (backupCreated) {
-            runCatching { commandRunner(listOf("rm", "-rf", backupAppBundle.absolutePath)) }
-        }
-        runCatching { dmgFile.delete() }
-        onShutdown()
-    }
+        // Фаза 2: единственным внешним вызовом /bin/sh выполняем переименование .app -> .app.old,
+        // перемещение staging -> .app, запуск новой версии, ожидание маркера и очистку/откат.
+        // После переименования .app текущая JVM больше не запускает новые дочерние процессы.
+        val token = UUID.randomUUID()
+        val markerFile = startupMarkerFile(token)
+        val swapCommand = buildMacSwapAndRelaunchCommand(
+            targetAppBundle = normalizedTarget,
+            stagingAppBundle = stagingAppBundle,
+            backupAppBundle = backupAppBundle,
+            token = token,
+            markerFile = markerFile,
+            timeoutMs = startupTimeoutMs,
+            openBinary = openBinary,
+        )
 
-    private fun rollbackMacAppBundle(
-        targetAppBundle: File,
-        backupAppBundle: File,
-        commandRunner: (List<String>) -> CommandResult,
-        cause: Throwable,
-    ) {
-        val rmPartial = runCatching { commandRunner(listOf("rm", "-rf", targetAppBundle.absolutePath)) }.getOrNull()
-        val restoreBackup = if (rmPartial?.exitCode == 0) {
-            runCatching { commandRunner(listOf("mv", backupAppBundle.absolutePath, targetAppBundle.absolutePath)) }.getOrNull()
-        } else {
-            null
-        }
-        if (rmPartial == null || rmPartial.exitCode != 0 || restoreBackup == null || restoreBackup.exitCode != 0) {
-            val rollbackDetails = restoreBackup?.output?.ifBlank { "код ${restoreBackup.exitCode}" }
-                ?: rmPartial?.output?.ifBlank { "код ${rmPartial.exitCode}" }
-                ?: "ошибка выполнения команды отката"
-            throw IOException(
-                "${cause.message ?: cause.javaClass.simpleName}; кроме того, не удалось автоматически восстановить " +
-                    "резервную копию из ${backupAppBundle.absolutePath}: $rollbackDetails",
-                cause,
+        val swapResult = try {
+            commandRunner(swapCommand)
+        } catch (e: Throwable) {
+            if (Files.exists(stagingAppBundle.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                !Files.exists(backupAppBundle.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                cleanupStagingDirectory(stagingAppBundle, commandRunner)
+                throw e
+            }
+            throw MacStartupUnconfirmedException(
+                "Не удалось определить результат переключения и запуска обновлённого приложения. " +
+                    "Проверьте ${normalizedTarget.absolutePath} и резервную копию ${backupAppBundle.absolutePath}. ${e.message}",
+                e,
             )
         }
+
+        when (swapResult.exitCode) {
+            0 -> {
+                runCatching { Files.deleteIfExists(dmgFile.toPath()) }
+                onShutdown()
+            }
+            MAC_STARTUP_UNCONFIRMED_EXIT_CODE -> {
+                val message = swapResult.output.ifBlank {
+                    "Не удалось подтвердить запуск обновлённого приложения. Новый экземпляр может ещё работать; " +
+                        "резервная копия сохранена в ${backupAppBundle.absolutePath}."
+                }
+                val ex = MacStartupUnconfirmedException(message, IOException(message))
+                logger.warn("macOS update startup is unconfirmed; backup retained at {}", backupAppBundle, ex)
+                throw ex
+            }
+            else -> {
+                throw IOException(
+                    swapResult.output.ifBlank {
+                        "Не удалось заменить и перезапустить ${normalizedTarget.absolutePath} (код ${swapResult.exitCode})"
+                    }
+                )
+            }
+        }
+    }
+
+    internal fun validateMacAppBundlePath(targetAppBundle: File) {
+        val normalized = targetAppBundle.toPath().toAbsolutePath().normalize()
+        val normalizedString = normalized.toString()
+        val fileName = normalized.fileName?.toString()
+        if (fileName.isNullOrBlank() ||
+            !fileName.endsWith(".app", ignoreCase = true) ||
+            fileName.length <= ".app".length ||
+            normalized.parent == null ||
+            normalizedString == "/" ||
+            normalizedString == "/Applications"
+        ) {
+            throw IOException("Небезопасный или некорректный путь к .app-бандлу: ${targetAppBundle.absolutePath}")
+        }
+        if (Files.isSymbolicLink(normalized)) {
+            throw IOException("Целевой .app-бандл не должен быть символической ссылкой: ${normalized}")
+        }
+    }
+
+    internal fun deleteTreeNoFollowLinks(root: Path) {
+        if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return
+        Files.walkFileTree(
+            root,
+            object : SimpleFileVisitor<Path>() {
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    Files.deleteIfExists(file)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                    if (exc != null) throw exc
+                    Files.deleteIfExists(dir)
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+    }
+
+    private fun cleanupStagingDirectory(
+        stagingAppBundle: File,
+        commandRunner: (List<String>) -> CommandResult,
+    ) {
+        val path = stagingAppBundle.toPath()
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+        val fileName = path.fileName?.toString().orEmpty()
+        if (!fileName.contains(".staging-")) {
+            logger.warn("Refusing to clean up unexpected staging path {}", path)
+            return
+        }
+        runCatching { commandRunner(listOf("rm", "-rf", "--", path.toString())) }
+        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            runCatching { deleteTreeNoFollowLinks(path) }
+                .onFailure { logger.warn("Could not remove staging directory {}", path, it) }
+        }
+    }
+
+    internal fun buildMacSwapAndRelaunchCommand(
+        targetAppBundle: File,
+        stagingAppBundle: File,
+        backupAppBundle: File,
+        token: UUID,
+        markerFile: File,
+        timeoutMs: Long = STARTUP_CONFIRM_TIMEOUT_MS,
+        openBinary: String = "open",
+    ): List<String> {
+        val timeoutTicks = ((timeoutMs + 199L) / 200L).coerceAtLeast(1L)
+        return listOf(
+            "/bin/sh",
+            "-c",
+            MAC_SWAP_AND_RELAUNCH_SCRIPT,
+            "database-copier-updater",
+            targetAppBundle.absolutePath,
+            stagingAppBundle.absolutePath,
+            backupAppBundle.absolutePath,
+            token.toString(),
+            markerFile.absolutePath,
+            timeoutTicks.toString(),
+            openBinary,
+        )
     }
 
     internal fun buildMacAttachCommand(dmgFile: File, mountPoint: File): List<String> = listOf(
@@ -393,16 +624,13 @@ object AppUpdater {
             listOf("hdiutil", "detach", mountPoint.absolutePath, "-quiet")
         }
 
-    internal fun buildMacRelaunchCommand(appBundle: File, token: UUID): List<String> = listOf(
-        "open",
-        "-n",
-        appBundle.absolutePath,
-        "--args",
-        "$UPDATE_TOKEN_ARG$token",
-    )
-
     internal fun findAppBundleInDirectory(mountPoint: File): File? =
-        mountPoint.listFiles()?.firstOrNull { it.isDirectory && it.name.endsWith(".app", ignoreCase = true) }
+        mountPoint.listFiles()?.firstOrNull {
+            !Files.isSymbolicLink(it.toPath()) &&
+                it.isDirectory &&
+                it.name.endsWith(".app", ignoreCase = true) &&
+                it.name.length > ".app".length
+        }
 
     /**
      * Определяет путь к текущему `.app`-бандлу на macOS (например, `/Applications/database-copier.app`),
@@ -432,37 +660,6 @@ object AppUpdater {
             current = current.parentFile
         }
         return null
-    }
-
-    internal fun relaunchMacAppAndAwaitReady(
-        targetAppBundle: File,
-        commandRunner: (List<String>) -> CommandResult = ::runCommand,
-        timeoutMs: Long = STARTUP_CONFIRM_TIMEOUT_MS,
-    ) {
-        val token = UUID.randomUUID()
-        val launchResult = try {
-            commandRunner(buildMacRelaunchCommand(targetAppBundle, token))
-        } catch (e: Exception) {
-            // A failure while reading the open command's output does not prove that Launch
-            // Services failed to start the app. Retain the backup until the user can inspect it.
-            throw MacStartupUnconfirmedException(
-                "Не удалось определить, запущено ли обновлённое приложение. " +
-                    "Резервная копия сохранена в ${targetAppBundle.absolutePath}.old. ${e.message}",
-                e,
-            )
-        }
-        if (launchResult.exitCode != 0) {
-            throw IOException("Не удалось запустить обновлённое приложение ${targetAppBundle.absolutePath}: ${launchResult.output}")
-        }
-        try {
-            awaitStartupMarker(token = token, timeoutMs = timeoutMs, spawnedProcess = null)
-        } catch (e: Exception) {
-            throw MacStartupUnconfirmedException(
-                "Не удалось подтвердить запуск обновлённого приложения. Новый экземпляр может ещё работать; " +
-                    "резервная копия сохранена в ${targetAppBundle.absolutePath}.old. ${e.message}",
-                e,
-            )
-        }
     }
 
     internal class MacStartupUnconfirmedException(message: String, cause: Throwable) : IOException(message, cause)

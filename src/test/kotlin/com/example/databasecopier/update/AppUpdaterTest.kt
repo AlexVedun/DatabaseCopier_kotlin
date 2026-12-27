@@ -12,9 +12,26 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.UUID
 
 class AppUpdaterTest {
+
+    private fun runRealCommand(command: List<String>): AppUpdater.CommandResult {
+        val process = ProcessBuilder(command)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().use { it.readText().trim() }
+        val exitCode = process.waitFor()
+        return AppUpdater.CommandResult(exitCode = exitCode, output = output)
+    }
+
+    private fun createFakeOpenScript(dir: File, body: String): File {
+        val script = File(dir, "fake-open.sh")
+        script.writeText("#!/bin/sh\nset -u\n$body\n")
+        assertTrue(script.setExecutable(true), "fake-open.sh must be executable")
+        return script
+    }
 
     @Test
     fun `compares semantic versions accurately`() {
@@ -93,149 +110,441 @@ class AppUpdaterTest {
     }
 
     @Test
-    fun `macOS DMG update keeps backup until relaunch succeeds, then removes backup before shutdown`() {
+    fun `macOS DMG update stages, clears xattr, detaches DMG, then swaps via external shell before shutdown`() {
         val tempDir = Files.createTempDirectory("mac-update-test-").toFile()
         try {
             val dmgFile = File(tempDir, "database-copier-1.3.0.dmg").apply { writeText("fake-dmg") }
             val targetApp = File(tempDir, "Applications/database-copier.app").apply { mkdirs() }
-            val backupApp = File(tempDir, "Applications/database-copier.app.old")
 
-            val events = mutableListOf<String>()
-            var relaunchedBundle: File? = null
+            val commands = mutableListOf<List<String>>()
+            var shutdownCalled = false
 
             AppUpdater.installMacDmgAndRestart(
                 dmgFile = dmgFile,
                 targetAppBundle = targetApp,
                 commandRunner = { cmd ->
-                    events.add(cmd.joinToString(" "))
+                    commands.add(cmd)
                     if (cmd.take(2) == listOf("hdiutil", "attach")) {
                         val mountPointPath = cmd[cmd.indexOf("-mountpoint") + 1]
                         File(mountPointPath, "database-copier.app").mkdirs()
                     }
                     AppUpdater.CommandResult(exitCode = 0, output = "")
                 },
-                relauncher = { app ->
-                    events.add("relaunch ${app.absolutePath}")
-                    relaunchedBundle = app
-                },
                 onShutdown = {
                     assertFalse(dmgFile.exists(), "DMG must be deleted BEFORE shutdown is triggered")
-                    events.add("shutdown")
+                    shutdownCalled = true
                 },
             )
 
-            val moveToBackupIdx = events.indexOf("mv ${targetApp.absolutePath} ${backupApp.absolutePath}")
-            val dittoIdx = events.indexOfFirst { it.startsWith("ditto ") && it.endsWith(targetApp.absolutePath) }
-            val relaunchIdx = events.indexOf("relaunch ${targetApp.absolutePath}")
-            val removeBackupIdx = events.indexOf("rm -rf ${backupApp.absolutePath}")
-            val shutdownIdx = events.indexOf("shutdown")
+            assertEquals(5, commands.size)
+            assertEquals(listOf("hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint"), commands[0].take(5))
+            assertEquals(dmgFile.absolutePath, commands[0].last())
 
-            assertTrue(moveToBackupIdx >= 0)
-            assertTrue(dittoIdx > moveToBackupIdx)
-            assertTrue(relaunchIdx > dittoIdx, "Relaunch must happen after ditto")
-            assertTrue(removeBackupIdx > relaunchIdx, "Backup .app.old must be removed only AFTER relaunch succeeds")
-            assertTrue(shutdownIdx > removeBackupIdx, "Shutdown must happen only AFTER backup cleanup completes")
+            assertEquals("ditto", commands[1][0])
+            assertTrue(commands[1][1].endsWith("/database-copier.app"))
+            val stagedPath = commands[1][2]
+            assertTrue(stagedPath.contains(".database-copier.app.staging-"))
+            assertEquals(targetApp.parentFile.absolutePath, File(stagedPath).parentFile.absolutePath)
 
-            assertEquals(targetApp, relaunchedBundle)
+            assertEquals(listOf("xattr", "-cr", stagedPath), commands[2])
+
+            assertEquals(listOf("hdiutil", "detach"), commands[3].take(2))
+            assertEquals("-quiet", commands[3].last())
+
+            assertEquals("/bin/sh", commands[4][0])
+            assertEquals("-c", commands[4][1])
+            assertEquals(targetApp.absolutePath, commands[4][4])
+            assertEquals(stagedPath, commands[4][5])
+            assertEquals(File(targetApp.parentFile, "database-copier.app.old").absolutePath, commands[4][6])
+
+            // JVM никогда не вызывает mv/rm/open после начала замены targetAppBundle
+            assertFalse(commands.any { it.firstOrNull() in setOf("mv", "rm", "open") })
+            assertTrue(shutdownCalled)
             assertFalse(dmgFile.exists(), "Temporary DMG file should be deleted after update")
         } finally {
-            tempDir.deleteRecursively()
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
         }
     }
 
     @Test
-    fun `macOS DMG update restores backup when ditto throws exception or relaunch fails`() {
-        val tempDir = Files.createTempDirectory("mac-update-rollback-test-").toFile()
+    fun `macOS DMG update leaves target untouched and cleans staging when ditto fails`() {
+        val tempDir = Files.createTempDirectory("mac-update-ditto-fail-test-").toFile()
         try {
             val dmgFile = File(tempDir, "database-copier-1.3.0.dmg").apply { writeText("fake-dmg") }
             val targetApp = File(tempDir, "Applications/database-copier.app").apply { mkdirs() }
-            val backupApp = File(tempDir, "Applications/database-copier.app.old")
+            val targetMarker = File(targetApp, "Contents/marker.txt").apply {
+                parentFile.mkdirs()
+                writeText("original-version")
+            }
 
-            // Случай 1: исключение при вызове ditto
-            val executedOnDittoException = mutableListOf<List<String>>()
+            val commands = mutableListOf<List<String>>()
+            var stagedDir: File? = null
+            var shutdownCalled = false
+
             assertThrows(IOException::class.java) {
                 AppUpdater.installMacDmgAndRestart(
                     dmgFile = dmgFile,
                     targetAppBundle = targetApp,
                     commandRunner = { cmd ->
-                        executedOnDittoException.add(cmd)
+                        commands.add(cmd)
                         when {
                             cmd.take(2) == listOf("hdiutil", "attach") -> {
                                 val mountPointPath = cmd[cmd.indexOf("-mountpoint") + 1]
                                 File(mountPointPath, "database-copier.app").mkdirs()
-                                AppUpdater.CommandResult(exitCode = 0, output = "")
-                            }
-                            cmd.firstOrNull() == "ditto" -> throw IOException("Process execution interrupted")
-                            else -> AppUpdater.CommandResult(exitCode = 0, output = "")
-                        }
-                    },
-                    relauncher = {},
-                )
-            }
-            assertTrue(executedOnDittoException.contains(listOf("mv", backupApp.absolutePath, targetApp.absolutePath)))
-
-            // Случай 2: ошибка при перезапуске нового .app
-            val executedOnRelaunchFailure = mutableListOf<List<String>>()
-            assertThrows(IOException::class.java) {
-                AppUpdater.installMacDmgAndRestart(
-                    dmgFile = dmgFile,
-                    targetAppBundle = targetApp,
-                    commandRunner = { cmd ->
-                        executedOnRelaunchFailure.add(cmd)
-                        if (cmd.take(2) == listOf("hdiutil", "attach")) {
-                            val mountPointPath = cmd[cmd.indexOf("-mountpoint") + 1]
-                            File(mountPointPath, "database-copier.app").mkdirs()
-                        }
-                        AppUpdater.CommandResult(exitCode = 0, output = "")
-                    },
-                    relauncher = {
-                        throw IOException("open -n failed")
-                    },
-                )
-            }
-            assertTrue(executedOnRelaunchFailure.contains(listOf("mv", backupApp.absolutePath, targetApp.absolutePath)))
-            assertFalse(executedOnRelaunchFailure.contains(listOf("rm", "-rf", backupApp.absolutePath)))
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun `macOS DMG update reports explicit error if rollback of backup also fails`() {
-        val tempDir = Files.createTempDirectory("mac-update-rollback-fail-test-").toFile()
-        try {
-            val dmgFile = File(tempDir, "database-copier-1.3.0.dmg").apply { writeText("fake-dmg") }
-            val targetApp = File(tempDir, "Applications/database-copier.app").apply { mkdirs() }
-            val backupApp = File(tempDir, "Applications/database-copier.app.old")
-
-            val ex = assertThrows(IOException::class.java) {
-                AppUpdater.installMacDmgAndRestart(
-                    dmgFile = dmgFile,
-                    targetAppBundle = targetApp,
-                    commandRunner = { cmd ->
-                        when {
-                            cmd.take(2) == listOf("hdiutil", "attach") -> {
-                                val mountPointPath = cmd[cmd.indexOf("-mountpoint") + 1]
-                                File(mountPointPath, "database-copier.app").mkdirs()
-                                AppUpdater.CommandResult(exitCode = 0, output = "")
+                                AppUpdater.CommandResult(0, "")
                             }
                             cmd.firstOrNull() == "ditto" -> {
-                                AppUpdater.CommandResult(exitCode = 1, output = "Disk I/O error")
+                                stagedDir = File(cmd[2]).apply {
+                                    mkdirs()
+                                    File(this, "partial.txt").writeText("partial")
+                                }
+                                AppUpdater.CommandResult(1, "Disk full")
                             }
-                            cmd == listOf("mv", backupApp.absolutePath, targetApp.absolutePath) -> {
-                                AppUpdater.CommandResult(exitCode = 1, output = "Permission denied")
+                            cmd.take(3) == listOf("rm", "-rf", "--") -> {
+                                AppUpdater.deleteTreeNoFollowLinks(File(cmd[3]).toPath())
+                                AppUpdater.CommandResult(0, "")
                             }
-                            else -> AppUpdater.CommandResult(exitCode = 0, output = "")
+                            else -> AppUpdater.CommandResult(0, "")
                         }
                     },
-                    relauncher = {},
+                    onShutdown = { shutdownCalled = true },
                 )
             }
 
-            assertTrue(ex.message!!.contains(backupApp.absolutePath))
-            assertTrue(ex.message!!.contains("Permission denied"))
+            assertEquals("original-version", targetMarker.readText())
+            assertNotNull(stagedDir)
+            assertFalse(stagedDir!!.exists(), "Staging directory must be cleaned up on ditto failure")
+            assertTrue(commands.any { it.take(2) == listOf("hdiutil", "detach") })
+            assertFalse(commands.any { it.firstOrNull() == "/bin/sh" })
+            assertFalse(commands.any { it.firstOrNull() == "mv" })
+            assertFalse(shutdownCalled)
         } finally {
-            tempDir.deleteRecursively()
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `macOS DMG update never deletes through mounted Applications symlink when ditto and detach both fail`() {
+        val tempDir = Files.createTempDirectory("mac-update-symlink-safety-").toFile()
+        try {
+            val fakeApplications = File(tempDir, "fake-Applications").apply { mkdirs() }
+            val currentApp = File(fakeApplications, "database-copier.app")
+            val currentMarker = File(currentApp, "Contents/marker.txt").apply {
+                parentFile.mkdirs()
+                writeText("database-copier-1.3.0")
+            }
+            val otherAppPlist = File(fakeApplications, "OtherApp.app/Contents/Info.plist").apply {
+                parentFile.mkdirs()
+                writeText("other-app-data")
+            }
+            val safariMarker = File(fakeApplications, "Safari.app/marker.txt").apply {
+                parentFile.mkdirs()
+                writeText("safari-data")
+            }
+            val dmgFile = File(tempDir, "database-copier-1.3.1.dmg").apply { writeText("fake-dmg") }
+            var mountPointDir: File? = null
+
+            assertThrows(IOException::class.java) {
+                AppUpdater.installMacDmgAndRestart(
+                    dmgFile = dmgFile,
+                    targetAppBundle = currentApp,
+                    commandRunner = { cmd ->
+                        when {
+                            cmd.take(2) == listOf("hdiutil", "attach") -> {
+                                val mountPoint = File(cmd[cmd.indexOf("-mountpoint") + 1])
+                                mountPointDir = mountPoint
+                                File(mountPoint, "database-copier.app").mkdirs()
+                                Files.createSymbolicLink(
+                                    File(mountPoint, "Applications").toPath(),
+                                    fakeApplications.toPath(),
+                                )
+                                AppUpdater.CommandResult(0, "")
+                            }
+                            cmd.firstOrNull() == "ditto" -> {
+                                AppUpdater.CommandResult(1, "ditto failed")
+                            }
+                            cmd.take(2) == listOf("hdiutil", "detach") -> {
+                                AppUpdater.CommandResult(16, "Resource busy")
+                            }
+                            else -> AppUpdater.CommandResult(0, "")
+                        }
+                    },
+                    onShutdown = {},
+                )
+            }
+
+            assertTrue(otherAppPlist.exists(), "OtherApp.app must remain untouched")
+            assertEquals("other-app-data", otherAppPlist.readText())
+            assertTrue(safariMarker.exists(), "Safari.app must remain untouched")
+            assertEquals("safari-data", safariMarker.readText())
+            assertTrue(currentMarker.exists(), "database-copier.app must remain untouched")
+            assertEquals("database-copier-1.3.0", currentMarker.readText())
+            assertNotNull(mountPointDir)
+            assertTrue(mountPointDir!!.exists(), "Mount point must not be recursively deleted while detach failed")
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `macOS swap script replaces target, cleans stale backup, awaits token, and removes backup on success`() {
+        val tempDir = Files.createTempDirectory("mac-swap-success-").toFile()
+        try {
+            val fakeApps = File(tempDir, "Applications").apply { mkdirs() }
+            val targetApp = File(fakeApps, "database-copier.app")
+            val stagingApp = File(fakeApps, ".database-copier.app.staging-123")
+            val backupApp = File(fakeApps, "database-copier.app.old")
+            val otherAppMarker = File(fakeApps, "OtherApp.app/Contents/Info.plist").apply {
+                parentFile.mkdirs()
+                writeText("keep-me")
+            }
+
+            File(targetApp, "Contents/version.txt").apply {
+                parentFile.mkdirs()
+                writeText("old-version")
+            }
+            File(stagingApp, "Contents/version.txt").apply {
+                parentFile.mkdirs()
+                writeText("new-version")
+            }
+            File(backupApp, "Contents/stale.txt").apply {
+                parentFile.mkdirs()
+                writeText("stale-backup")
+            }
+
+            val token = UUID.randomUUID()
+            val markerFile = File(tempDir, "update-startup-$token.marker")
+            val fakeOpen = createFakeOpenScript(
+                tempDir,
+                """
+                    target="${'$'}2"
+                    token_arg="${'$'}4"
+                    backup="${'$'}{target}.old"
+                    [ "${'$'}(cat "${'$'}target/Contents/version.txt")" = "new-version" ] || exit 10
+                    [ "${'$'}(cat "${'$'}backup/Contents/version.txt")" = "old-version" ] || exit 11
+                    token="${'$'}{token_arg#--database-copier-update-token=}"
+                    printf '%s' "${'$'}token" > "${markerFile.absolutePath}"
+                    exit 0
+                """.trimIndent(),
+            )
+
+            val command = AppUpdater.buildMacSwapAndRelaunchCommand(
+                targetAppBundle = targetApp,
+                stagingAppBundle = stagingApp,
+                backupAppBundle = backupApp,
+                token = token,
+                markerFile = markerFile,
+                timeoutMs = 2_000L,
+                openBinary = fakeOpen.absolutePath,
+            )
+            val result = runRealCommand(command)
+
+            assertEquals(0, result.exitCode, "Swap script failed: ${result.output}")
+            assertEquals("new-version", File(targetApp, "Contents/version.txt").readText())
+            assertFalse(backupApp.exists(), "Backup .old must be deleted after marker confirmation")
+            assertFalse(stagingApp.exists(), "Staging bundle must be moved into target")
+            assertFalse(markerFile.exists(), "Startup marker must be deleted after confirmation")
+            assertEquals("keep-me", otherAppMarker.readText())
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `macOS swap script rolls back target when launch command fails`() {
+        val tempDir = Files.createTempDirectory("mac-swap-rollback-").toFile()
+        try {
+            val fakeApps = File(tempDir, "Applications").apply { mkdirs() }
+            val targetApp = File(fakeApps, "database-copier.app")
+            val stagingApp = File(fakeApps, ".database-copier.app.staging-456")
+            val backupApp = File(fakeApps, "database-copier.app.old")
+            val otherAppMarker = File(fakeApps, "OtherApp.app/Contents/Info.plist").apply {
+                parentFile.mkdirs()
+                writeText("keep-me")
+            }
+
+            File(targetApp, "Contents/version.txt").apply {
+                parentFile.mkdirs()
+                writeText("old-version")
+            }
+            File(stagingApp, "Contents/version.txt").apply {
+                parentFile.mkdirs()
+                writeText("new-version")
+            }
+
+            val token = UUID.randomUUID()
+            val markerFile = File(tempDir, "update-startup-$token.marker")
+            val fakeOpen = createFakeOpenScript(
+                tempDir,
+                """
+                    echo "open failed" >&2
+                    exit 1
+                """.trimIndent(),
+            )
+
+            val command = AppUpdater.buildMacSwapAndRelaunchCommand(
+                targetAppBundle = targetApp,
+                stagingAppBundle = stagingApp,
+                backupAppBundle = backupApp,
+                token = token,
+                markerFile = markerFile,
+                timeoutMs = 2_000L,
+                openBinary = fakeOpen.absolutePath,
+            )
+            val result = runRealCommand(command)
+
+            assertTrue(result.exitCode != 0 && result.exitCode != AppUpdater.MAC_STARTUP_UNCONFIRMED_EXIT_CODE)
+            assertEquals("old-version", File(targetApp, "Contents/version.txt").readText())
+            assertFalse(backupApp.exists(), "Backup must be moved back to target on launch failure")
+            assertFalse(stagingApp.exists(), "Staging bundle must not remain after rollback")
+            assertEquals("keep-me", otherAppMarker.readText())
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `macOS swap script exits 42 and retains backup when startup confirmation times out`() {
+        val tempDir = Files.createTempDirectory("mac-swap-timeout-").toFile()
+        try {
+            val fakeApps = File(tempDir, "Applications").apply { mkdirs() }
+            val targetApp = File(fakeApps, "database-copier.app")
+            val stagingApp = File(fakeApps, ".database-copier.app.staging-789")
+            val backupApp = File(fakeApps, "database-copier.app.old")
+            val otherAppMarker = File(fakeApps, "OtherApp.app/Contents/Info.plist").apply {
+                parentFile.mkdirs()
+                writeText("keep-me")
+            }
+
+            File(targetApp, "Contents/version.txt").apply {
+                parentFile.mkdirs()
+                writeText("old-version")
+            }
+            File(stagingApp, "Contents/version.txt").apply {
+                parentFile.mkdirs()
+                writeText("new-version")
+            }
+
+            val token = UUID.randomUUID()
+            val markerFile = File(tempDir, "update-startup-$token.marker")
+            val fakeOpen = createFakeOpenScript(tempDir, "exit 0")
+
+            val command = AppUpdater.buildMacSwapAndRelaunchCommand(
+                targetAppBundle = targetApp,
+                stagingAppBundle = stagingApp,
+                backupAppBundle = backupApp,
+                token = token,
+                markerFile = markerFile,
+                timeoutMs = 200L,
+                openBinary = fakeOpen.absolutePath,
+            )
+            val result = runRealCommand(command)
+
+            assertEquals(AppUpdater.MAC_STARTUP_UNCONFIRMED_EXIT_CODE, result.exitCode, result.output)
+            assertEquals("new-version", File(targetApp, "Contents/version.txt").readText())
+            assertEquals("old-version", File(backupApp, "Contents/version.txt").readText())
+            assertEquals("keep-me", otherAppMarker.readText())
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `macOS DMG update throws MacStartupUnconfirmedException and skips shutdown when swap script exits 42`() {
+        val tempDir = Files.createTempDirectory("mac-update-unconfirmed-test-").toFile()
+        try {
+            val dmgFile = File(tempDir, "update.dmg").apply { writeText("fake-dmg") }
+            val targetApp = File(tempDir, "Applications/database-copier.app").apply { mkdirs() }
+            var shutdownCalled = false
+
+            val ex = assertThrows(AppUpdater.MacStartupUnconfirmedException::class.java) {
+                AppUpdater.installMacDmgAndRestart(
+                    dmgFile = dmgFile,
+                    targetAppBundle = targetApp,
+                    commandRunner = { command ->
+                        when {
+                            command.take(2) == listOf("hdiutil", "attach") -> {
+                                File(command[command.indexOf("-mountpoint") + 1], "database-copier.app").mkdirs()
+                                AppUpdater.CommandResult(0, "")
+                            }
+                            command.firstOrNull() == "/bin/sh" -> {
+                                AppUpdater.CommandResult(
+                                    AppUpdater.MAC_STARTUP_UNCONFIRMED_EXIT_CODE,
+                                    "backup retained at ${targetApp.absolutePath}.old",
+                                )
+                            }
+                            else -> AppUpdater.CommandResult(0, "")
+                        }
+                    },
+                    onShutdown = { shutdownCalled = true },
+                )
+            }
+
+            assertTrue(ex.message!!.contains("${targetApp.absolutePath}.old"))
+            assertFalse(shutdownCalled)
+            assertTrue(dmgFile.exists(), "DMG should not be deleted when startup is unconfirmed")
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `validateMacAppBundlePath rejects unsafe paths and symlinks`() {
+        assertThrows(IOException::class.java) { AppUpdater.validateMacAppBundlePath(File("/")) }
+        assertThrows(IOException::class.java) { AppUpdater.validateMacAppBundlePath(File("/Applications")) }
+        assertThrows(IOException::class.java) { AppUpdater.validateMacAppBundlePath(File("/Applications/not-a-bundle")) }
+        assertThrows(IOException::class.java) { AppUpdater.validateMacAppBundlePath(File("/Applications/.app")) }
+
+        val tempDir = Files.createTempDirectory("mac-validate-symlink-").toFile()
+        try {
+            val realDir = File(tempDir, "real.app").apply { mkdirs() }
+            val symlinkBundle = File(tempDir, "link.app")
+            Files.createSymbolicLink(symlinkBundle.toPath(), realDir.toPath())
+
+            assertThrows(IOException::class.java) {
+                AppUpdater.validateMacAppBundlePath(symlinkBundle)
+            }
+            AppUpdater.validateMacAppBundlePath(realDir)
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `findAppBundleInDirectory ignores symlinked app bundles`() {
+        val tempDir = Files.createTempDirectory("mac-find-bundle-").toFile()
+        try {
+            val externalBundle = File(tempDir, "external.app").apply { mkdirs() }
+            val mountDir = File(tempDir, "mount").apply { mkdirs() }
+            Files.createSymbolicLink(File(mountDir, "symlink.app").toPath(), externalBundle.toPath())
+
+            assertNull(AppUpdater.findAppBundleInDirectory(mountDir))
+
+            val realBundle = File(mountDir, "database-copier.app").apply { mkdirs() }
+            assertEquals(realBundle, AppUpdater.findAppBundleInDirectory(mountDir))
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
+        }
+    }
+
+    @Test
+    fun `deleteTreeNoFollowLinks removes symlink without deleting target directory contents`() {
+        val tempDir = Files.createTempDirectory("delete-nofollow-test-").toFile()
+        try {
+            val externalDir = File(tempDir, "external").apply { mkdirs() }
+            val externalFile = File(externalDir, "important.txt").apply { writeText("must-survive") }
+            val treeDir = File(tempDir, "tree").apply { mkdirs() }
+            val linkToExternal = File(treeDir, "Applications").toPath()
+            Files.createSymbolicLink(linkToExternal, externalDir.toPath())
+            File(treeDir, "regular.txt").writeText("delete-me")
+
+            AppUpdater.deleteTreeNoFollowLinks(treeDir.toPath())
+
+            assertFalse(Files.exists(treeDir.toPath(), LinkOption.NOFOLLOW_LINKS))
+            assertTrue(externalFile.exists(), "External directory contents must never be deleted via symlink")
+            assertEquals("must-survive", externalFile.readText())
+        } finally {
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
         }
     }
 
@@ -287,7 +596,7 @@ class AppUpdaterTest {
             assertFalse(downloadedAppImage.exists(), "Downloaded staging file should be removed")
             assertEquals(targetAppImage, relaunchedFile)
         } finally {
-            tempDir.deleteRecursively()
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
         }
     }
 
@@ -327,7 +636,7 @@ class AppUpdaterTest {
                 )
             }
         } finally {
-            tempDir.deleteRecursively()
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
         }
     }
 
@@ -359,7 +668,7 @@ class AppUpdaterTest {
             assertTrue(destFile.exists())
             assertEquals(100L, destFile.length())
         } finally {
-            tempDir.deleteRecursively()
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
         }
     }
 
@@ -373,10 +682,16 @@ class AppUpdaterTest {
             val unrelatedToken = UUID.randomUUID()
             val marker = AppUpdater.startupMarkerFile(expectedToken)
 
-            assertEquals(
-                listOf("open", "-n", "/Applications/database-copier.app", "--args", "--database-copier-update-token=$expectedToken"),
-                AppUpdater.buildMacRelaunchCommand(File("/Applications/database-copier.app"), expectedToken),
+            val swapCmd = AppUpdater.buildMacSwapAndRelaunchCommand(
+                targetAppBundle = File("/Applications/database-copier.app"),
+                stagingAppBundle = File("/Applications/.database-copier.app.staging-1"),
+                backupAppBundle = File("/Applications/database-copier.app.old"),
+                token = expectedToken,
+                markerFile = marker,
             )
+            assertEquals("/bin/sh", swapCmd[0])
+            assertEquals(expectedToken.toString(), swapCmd[7])
+            assertEquals(marker.absolutePath, swapCmd[8])
 
             AppUpdater.notifyStartupSucceeded(emptyList())
             AppUpdater.notifyStartupSucceeded(listOf("--database-copier-update-token=$unrelatedToken"))
@@ -395,61 +710,7 @@ class AppUpdaterTest {
             assertTrue(AppUpdater.startupMarkerFile(unrelatedToken).exists())
         } finally {
             AppUpdater.startupMarkerDir = originalMarkerDir
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun `macOS keeps backup when launched app has not confirmed startup`() {
-        val tempDir = Files.createTempDirectory("mac-update-unconfirmed-test-").toFile()
-        try {
-            val dmgFile = File(tempDir, "update.dmg").apply { writeText("fake-dmg") }
-            val targetApp = File(tempDir, "Applications/database-copier.app").apply { mkdirs() }
-            val backupApp = File(tempDir, "Applications/database-copier.app.old")
-            val commands = mutableListOf<List<String>>()
-            var shutdownCalled = false
-
-            assertThrows(AppUpdater.MacStartupUnconfirmedException::class.java) {
-                AppUpdater.installMacDmgAndRestart(
-                    dmgFile = dmgFile,
-                    targetAppBundle = targetApp,
-                    commandRunner = { command ->
-                        commands.add(command)
-                        if (command.take(2) == listOf("hdiutil", "attach")) {
-                            File(command[command.indexOf("-mountpoint") + 1], "database-copier.app").mkdirs()
-                        }
-                        AppUpdater.CommandResult(0, "")
-                    },
-                    relauncher = { throw AppUpdater.MacStartupUnconfirmedException("timeout", IOException("timeout")) },
-                    onShutdown = { shutdownCalled = true },
-                )
-            }
-
-            assertTrue(commands.contains(listOf("mv", targetApp.absolutePath, backupApp.absolutePath)))
-            assertFalse(commands.contains(listOf("mv", backupApp.absolutePath, targetApp.absolutePath)))
-            assertFalse(commands.contains(listOf("rm", "-rf", backupApp.absolutePath)))
-            assertFalse(shutdownCalled)
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun `macOS launch timeout is reported as unconfirmed instead of safe to roll back`() {
-        val originalMarkerDir = AppUpdater.startupMarkerDir
-        val tempDir = Files.createTempDirectory("mac-startup-timeout-test-").toFile()
-        try {
-            AppUpdater.startupMarkerDir = tempDir
-            assertThrows(AppUpdater.MacStartupUnconfirmedException::class.java) {
-                AppUpdater.relaunchMacAppAndAwaitReady(
-                    targetAppBundle = File("/Applications/database-copier.app"),
-                    commandRunner = { AppUpdater.CommandResult(0, "") },
-                    timeoutMs = 100L,
-                )
-            }
-        } finally {
-            AppUpdater.startupMarkerDir = originalMarkerDir
-            tempDir.deleteRecursively()
+            AppUpdater.deleteTreeNoFollowLinks(tempDir.toPath())
         }
     }
 }
