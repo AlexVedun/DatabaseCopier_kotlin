@@ -135,7 +135,7 @@ jobs:
   macos:
     name: macOS DMG (Apple Silicon)
     needs: [version, test]
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       APP_VERSION: ${{ needs.version.outputs.value }}
     steps:
@@ -146,6 +146,10 @@ jobs:
           java-version: 25
           java-package: jdk+jmods
           cache: gradle
+      - name: Verify Xcode and actool
+        run: |
+          xcodebuild -version
+          xcrun --find actool
       - name: Build DMG
         run: ./gradlew macDmg --no-daemon -PappVersion="$APP_VERSION" -PfullRuntime=false
       - uses: actions/upload-artifact@v7

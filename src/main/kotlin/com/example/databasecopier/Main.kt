@@ -23,10 +23,37 @@ import javafx.scene.image.Image
 import javafx.scene.layout.BorderPane
 import javafx.stage.Stage
 import java.awt.Taskbar
+import java.io.File
 import java.util.Locale
 import javax.imageio.ImageIO
 
+internal fun resolveAppIconResourcePath(
+    isDark: Boolean,
+    osName: String = System.getProperty("os.name"),
+): String = if (osName.lowercase().contains("mac")) {
+    if (isDark) "/database-copier-macos-dark.png" else "/database-copier-macos-light.png"
+} else {
+    "/database-copier.png"
+}
+
+internal fun hasNativeMacAdaptiveIcon(
+    osName: String = System.getProperty("os.name"),
+    osVersion: String = System.getProperty("os.version"),
+    jpackageAppPath: String? = System.getProperty("jpackage.app-path"),
+): Boolean {
+    if (!osName.lowercase().contains("mac")) return false
+    val majorVersion = osVersion.substringBefore('.').toIntOrNull() ?: return false
+    if (majorVersion < 26) return false
+    val appPath = jpackageAppPath?.takeIf { it.isNotBlank() } ?: return false
+    val bundleDir = AppUpdater.findEnclosingAppBundle(File(appPath)) ?: return false
+    return File(bundleDir, "Contents/Resources/Assets.car").isFile
+}
+
 class DatabaseCopierApp : Application() {
+
+    private val fxIconCache = mutableMapOf<String, Image>()
+    private val awtIconCache = mutableMapOf<String, java.awt.Image>()
+    private var dockIconOverridden = false
 
     // Немодальное окно просмотра лога — синглтон (в отличие от CopyView/SessionsView), чтобы
     // повторный клик "Файл лога" не плодил новые окна поверх уже открытого, а просто выводил его
@@ -55,7 +82,7 @@ class DatabaseCopierApp : Application() {
         // высоту, которая раньше (до добавления строки меню) была у него целиком.
         val scene = Scene(root, 900.0, 710.0)
         stage.title = AppInfo.windowTitle
-        applyAppIcons(stage)
+        ThemeManager.addDarkModeListener { isDark -> applyAppIcons(stage, isDark) }
         stage.scene = scene
         stage.show()
 
@@ -157,16 +184,32 @@ class DatabaseCopierApp : Application() {
         }
     }
 
-    private fun applyAppIcons(stage: Stage) {
-        DatabaseCopierApp::class.java.getResourceAsStream("/database-copier.png")?.use { stream ->
-            stage.icons.add(Image(stream))
+    private fun applyAppIcons(stage: Stage, isDark: Boolean) {
+        val resourcePath = resolveAppIconResourcePath(isDark = isDark)
+        val fxImage = fxIconCache[resourcePath]
+            ?: DatabaseCopierApp::class.java.getResourceAsStream(resourcePath)?.use { stream ->
+                Image(stream)
+            }?.also { fxIconCache[resourcePath] = it }
+        if (fxImage != null) {
+            stage.icons.setAll(fxImage)
+        }
+        // На macOS 26 Tahoe в режиме SYSTEM позволяем системе самой рисовать адаптивную иконку
+        // из Assets.car (Light/Dark/Clear/Tinted). Как только пользователь вручную переключил
+        // тему внутри приложения, обновляем Dock-иконку (и не передаём null в CTaskbarPeer).
+        if (!dockIconOverridden && ThemeManager.currentMode == AppThemeMode.SYSTEM && hasNativeMacAdaptiveIcon()) {
+            return
         }
         runCatching {
             if (Taskbar.isTaskbarSupported()) {
                 val taskbar = Taskbar.getTaskbar()
                 if (taskbar.isSupported(Taskbar.Feature.ICON_IMAGE)) {
-                    DatabaseCopierApp::class.java.getResource("/database-copier.png")?.let { url ->
-                        taskbar.iconImage = ImageIO.read(url)
+                    val awtImage = awtIconCache[resourcePath]
+                        ?: DatabaseCopierApp::class.java.getResource(resourcePath)?.let { url ->
+                            ImageIO.read(url)
+                        }?.also { awtIconCache[resourcePath] = it }
+                    if (awtImage != null) {
+                        taskbar.iconImage = awtImage
+                        dockIconOverridden = true
                     }
                 }
             }

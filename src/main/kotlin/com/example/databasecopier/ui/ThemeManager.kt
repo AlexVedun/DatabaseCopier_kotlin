@@ -11,6 +11,7 @@ import javafx.beans.value.ChangeListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 enum class AppThemeMode(val messageKey: String) {
@@ -41,11 +42,21 @@ object ThemeManager {
 
     private var initialized = false
     private var appliedDark: Boolean? = null
+    private val darkModeListeners = CopyOnWriteArrayList<(Boolean) -> Unit>()
 
     private val fxColorSchemeListener = ChangeListener<ColorScheme> { _, _, _ ->
         if (currentMode == AppThemeMode.SYSTEM) {
             applyEffectiveTheme()
         }
+    }
+
+    fun addDarkModeListener(listener: (Boolean) -> Unit) {
+        darkModeListeners.add(listener)
+        appliedDark?.let { dark -> runCatching { listener(dark) } }
+    }
+
+    fun removeDarkModeListener(listener: (Boolean) -> Unit) {
+        darkModeListeners.remove(listener)
     }
 
     fun init() {
@@ -79,17 +90,22 @@ object ThemeManager {
             AppThemeMode.LIGHT -> applyStylesheet(dark = false)
             AppThemeMode.DARK -> applyStylesheet(dark = true)
             AppThemeMode.SYSTEM -> {
-                // Мгновенно выставляем начальную тему по встроенному свойству JavaFX без блокировки
-                // UI-потока внешними процессами, а опрос gsettings/gdbus выполняем в фоне.
                 val fxScheme = runCatching { Platform.getPreferences().colorScheme }.getOrNull()
-                if (appliedDark == null) {
+                val isLinux = System.getProperty("os.name").lowercase().contains("linux")
+                if (!isLinux) {
                     applyStylesheet(dark = fxScheme == ColorScheme.DARK)
-                }
-                AppScope.scope.launch(Dispatchers.IO) {
-                    val dark = detectSystemDark(fxColorScheme = fxScheme)
-                    Platform.runLater {
-                        if (currentMode == AppThemeMode.SYSTEM) {
-                            applyStylesheet(dark = dark)
+                } else {
+                    // Мгновенно выставляем начальную тему по встроенному свойству JavaFX без блокировки
+                    // UI-потока внешними процессами, а опрос gsettings/gdbus выполняем в фоне.
+                    if (appliedDark == null) {
+                        applyStylesheet(dark = fxScheme == ColorScheme.DARK)
+                    }
+                    AppScope.scope.launch(Dispatchers.IO) {
+                        val dark = detectSystemDark(fxColorScheme = fxScheme)
+                        Platform.runLater {
+                            if (currentMode == AppThemeMode.SYSTEM) {
+                                applyStylesheet(dark = dark)
+                            }
                         }
                     }
                 }
@@ -102,6 +118,7 @@ object ThemeManager {
         appliedDark = dark
         val theme = if (dark) PrimerDark() else PrimerLight()
         Application.setUserAgentStylesheet(theme.userAgentStylesheet)
+        darkModeListeners.forEach { listener -> runCatching { listener(dark) } }
     }
 
     internal fun detectSystemDark(

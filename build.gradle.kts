@@ -225,24 +225,118 @@ val windowsExe = tasks.register<Exec>("windowsExe") {
     )
 }
 
+val macAppImageDir = layout.buildDirectory.dir("jpackage/macos")
+val macAppBundleDir = macAppImageDir.map { it.dir("$packageName.app") }
+
+val macAppImage = tasks.register<Exec>("macAppImage") {
+    group = "distribution"
+    description = "Собирает .app-бандл macOS через jpackage"
+    dependsOn(prepareJpackageInput)
+
+    doFirst {
+        check(isMacOs) { "Задачу macAppImage необходимо запускать на macOS" }
+        verifyJpackageRuntime()
+        delete(macAppImageDir)
+        macAppImageDir.get().asFile.mkdirs()
+    }
+
+    commandLine(
+        *(jpackageCommonArgs("app-image", macAppImageDir.get().asFile) + listOf(
+            "--icon", file("packaging/macos/database-copier.icns").absolutePath,
+            "--mac-package-identifier", "com.example.databasecopier",
+        )).toTypedArray()
+    )
+}
+
+// На macOS 26 Tahoe адаптивная иконка (Light / Dark / Clear / Tinted) для закрытого приложения
+// в Finder/Spotlight/Dock читается из Assets.car по ключу CFBundleIconName в Info.plist.
+// Компилируем Icon Composer bundle (AppIcon.icon) через xcrun actool, прописываем ключ и
+// повторно подписываем бандл ad-hoc подписью для Apple Silicon.
+val embedMacAppIcon = tasks.register("embedMacAppIcon") {
+    group = "distribution"
+    description = "Компилирует AppIcon.icon в Assets.car и встраивает адаптивную иконку в .app-бандл macOS"
+    dependsOn(macAppImage)
+
+    val iconBundle = file("packaging/macos/AppIcon.icon")
+    val appBundle = macAppBundleDir
+    val partialPlist = layout.buildDirectory.file("mac-icon/assetcatalog_generated_info.plist")
+
+    doLast {
+        check(isMacOs) { "Задачу embedMacAppIcon необходимо запускать на macOS" }
+        check(iconBundle.isDirectory) { "Icon Composer bundle не найден: ${iconBundle.absolutePath}" }
+
+        val bundleDir = appBundle.get().asFile
+        val resourcesDir = bundleDir.resolve("Contents/Resources")
+        val infoPlist = bundleDir.resolve("Contents/Info.plist")
+        val partialPlistFile = partialPlist.get().asFile
+        partialPlistFile.parentFile.mkdirs()
+
+        fun runTool(command: List<String>, allowFailure: Boolean = false): Pair<Int, String> {
+            val process = ProcessBuilder(command)
+                // Xcode 26 actool/ibtoold может падать с "Bad file descriptor", если stdin закрыт в CI.
+                .redirectInput(File("/dev/null"))
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.bufferedReader().use { it.readText().trim() }
+            val exitCode = process.waitFor()
+            if (!allowFailure && exitCode != 0) {
+                error("Команда завершилась с кодом $exitCode: ${command.joinToString(" ")}\n$output")
+            }
+            return exitCode to output
+        }
+
+        runTool(
+            listOf(
+                "xcrun", "actool", iconBundle.absolutePath,
+                "--compile", resourcesDir.absolutePath,
+                "--output-format", "human-readable-text",
+                "--notices", "--warnings", "--errors",
+                "--output-partial-info-plist", partialPlistFile.absolutePath,
+                "--app-icon", "AppIcon",
+                "--include-all-app-icons",
+                "--enable-on-demand-resources", "NO",
+                "--development-region", "en",
+                "--target-device", "mac",
+                "--minimum-deployment-target", "14.0",
+                "--platform", "macosx",
+            )
+        )
+
+        val assetsCar = resourcesDir.resolve("Assets.car")
+        check(assetsCar.isFile && assetsCar.length() > 0L) {
+            "actool не создал Assets.car в ${resourcesDir.absolutePath}"
+        }
+
+        // Оставляем CFBundleIconFile (database-copier.icns) для macOS < 26.
+        runTool(listOf("/usr/libexec/PlistBuddy", "-c", "Delete :CFBundleIconName", infoPlist.absolutePath), allowFailure = true)
+        runTool(listOf("/usr/libexec/PlistBuddy", "-c", "Add :CFBundleIconName string AppIcon", infoPlist.absolutePath))
+
+        runTool(listOf("codesign", "--force", "--deep", "--sign", "-", bundleDir.absolutePath))
+        runTool(listOf("codesign", "--verify", "--deep", "--strict", bundleDir.absolutePath))
+    }
+}
+
 val macDmg = tasks.register<Exec>("macDmg") {
     group = "distribution"
     description = "Собирает установочный образ macOS (.dmg) через jpackage"
-    dependsOn(prepareJpackageInput)
+    dependsOn(embedMacAppIcon)
 
     val outputDir = layout.buildDirectory.dir("installer/macos")
     doFirst {
         check(isMacOs) { "Задачу macDmg необходимо запускать на macOS" }
-        verifyJpackageRuntime()
         delete(outputDir)
         outputDir.get().asFile.mkdirs()
     }
 
     commandLine(
-        *(jpackageCommonArgs("dmg", outputDir.get().asFile) + listOf(
-            "--icon", file("packaging/macos/database-copier.icns").absolutePath,
-            "--mac-package-identifier", "com.example.databasecopier",
-        )).toTypedArray()
+        "jpackage",
+        "--type", "dmg",
+        "--name", packageName,
+        "--app-version", project.version.toString(),
+        "--vendor", packageVendor,
+        "--description", packageDescription,
+        "--app-image", macAppBundleDir.get().asFile.absolutePath,
+        "--dest", outputDir.get().asFile.absolutePath,
     )
 }
 
